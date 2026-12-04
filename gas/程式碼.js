@@ -69,6 +69,11 @@ function num(v, fallback) {
   return isNaN(n) ? fallback : n;
 }
 
+function snapOr(v, fallback) {
+  const n = num(v, 0);
+  return n > 0 ? n : fallback;
+}
+
 function safeText(s) {
   s = String(s === null || s === undefined ? '' : s);
   return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
@@ -119,7 +124,7 @@ function readRecords() {
   return { sheet, rows: readRecRange(sheet) };
 }
 
-// 優先使用該列的價格快照；舊資料（H、I 欄空白）退回品項設定的現行價格
+// 優先使用該列的價格快照；快照空白或 0（記錄當下尚未設定）退回品項設定的現行值
 function rowToItem(r, priceMap) {
   const name = toStr(r[2]);
   const pm = priceMap[name] || { price: 0, cost: 0 };
@@ -130,8 +135,8 @@ function rowToItem(r, priceMap) {
     prepared: (Number(r[4]) || 0) + extra,   // 備貨總量＝原備貨＋追加
     extra,
     waste: hasVal(r[5]) ? Number(r[5]) : null,
-    price: num(r[7], pm.price),
-    cost: num(r[8], pm.cost)
+    price: snapOr(r[7], pm.price),
+    cost: snapOr(r[8], pm.cost)
   };
 }
 
@@ -201,6 +206,9 @@ function saveItem(data) {
   if (name !== searchName && rows.some(r => toStr(r[0]) === name)) return respond({ error: '已有同名品項' });
   const sweets = (data.sweetnesses || []).map(s => String(s).replace(/[,，]/g, '').trim()).filter(Boolean);
   const row = [safeText(name), Number(data.price) || 0, Number(data.cost) || 0, safeText(sweets.join(','))];
+  const next = { price: row[1], cost: row[2] };
+  const prev = idx >= 0 ? getPriceMap()[searchName] : null;
+  freezeSnapshots(searchName, prev || next, next);
   if (idx >= 0) {
     sheet.getRange(idx + 2, 1, 1, 4).setValues([row]);
     if (name !== searchName) renameInRecords(searchName, name);
@@ -208,6 +216,26 @@ function saveItem(data) {
     sheet.appendRow(row);
   }
   return respond({ ok: true });
+}
+
+// 出攤紀錄中快照空白或 0 的列：以調整前的值定版（原本沒設定則用新值），之後再改價不會回溯影響
+function freezeSnapshots(name, prev, next) {
+  const sheet = SS.getSheetByName('出攤紀錄');
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  const price = prev.price > 0 ? prev.price : next.price;
+  const cost  = prev.cost  > 0 ? prev.cost  : next.cost;
+  const rows = readRecRange(sheet);
+  let changed = false;
+  const values = rows.map(r => {
+    if (toStr(r[2]) !== name) return [r[7], r[8]];
+    const h = num(r[7], 0) > 0 || !(price > 0) ? r[7] : price;
+    const i = num(r[8], 0) > 0 || !(cost > 0) ? r[8] : cost;
+    if (h !== r[7] || i !== r[8]) changed = true;
+    return [h, i];
+  });
+  if (!changed) return;
+  ensureRecCols(sheet);
+  sheet.getRange(2, 8, rows.length, 2).setValues(values);
 }
 
 function renameInRecords(oldName, newName) {
@@ -222,7 +250,12 @@ function deleteItem(data) {
   if (sheet.getLastRow() <= 1) return respond({ ok: true });
   const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (toStr(rows[i][0]) === data.name) { sheet.deleteRow(i + 2); break; }
+    if (toStr(rows[i][0]) === data.name) {
+      const cur = getPriceMap()[data.name];
+      if (cur) freezeSnapshots(data.name, cur, cur);
+      sheet.deleteRow(i + 2);
+      break;
+    }
   }
   return respond({ ok: true });
 }
@@ -295,7 +328,7 @@ function openStall(data) {
     if (toStr(r[0]) !== date) return;
     toDelete.push(i + 2);
     const name = toStr(r[2]);
-    if (hasVal(r[7]) && hasVal(r[8])) oldSnap[name] = { price: Number(r[7]), cost: Number(r[8]) };
+    oldSnap[name] = { price: num(r[7], 0), cost: num(r[8], 0) };
     oldExtra[name] = num(r[9], 0);
   });
   const extraOf = it => hasVal(it.extra) ? Number(it.extra) : (oldExtra[String(it.name).trim()] || 0);
@@ -318,7 +351,9 @@ function openStall(data) {
 
   const newRows = items.map(it => {
     const name = String(it.name).trim();
-    const snap = oldSnap[name] || priceMap[name] || { price: num(it.price, 0), cost: num(it.cost, 0) };
+    const cur = priceMap[name] || { price: num(it.price, 0), cost: num(it.cost, 0) };
+    const old = oldSnap[name] || {};
+    const snap = { price: snapOr(old.price, cur.price), cost: snapOr(old.cost, cur.cost) };
     return [
       date, safeText(location), safeText(name), safeText(it.sweetness || ''),
       Number(it.prepared),

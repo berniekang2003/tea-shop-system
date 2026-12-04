@@ -1095,7 +1095,7 @@ async function saveItemAction(btn) {
     const res = await apiPost({ action: 'saveItem', originalName: state.editItemOriginal || name, name, price, cost, sweetnesses: window._editSweets || [] });
     if (res.ok) {
       state.items = (await apiGet('getItems')).items || [];
-      state.records = null;
+      await refreshStall();
       toast('已儲存');
       go('settings');
       return;

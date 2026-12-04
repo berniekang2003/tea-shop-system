@@ -277,4 +277,45 @@ t('openStall allows base 0 only when extra > 0 (given or preserved); >4 items ok
   const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((n, i) => ({ name: n, prepared: i + 1 }));
   assert.deepStrictEqual(post({ action: 'openStall', date: '20261107', location: '中友', items: six }), { ok: true }); assert.strictEqual(get({ action: 'getStallData', date: '20261107' }).items.length, 6);
 });
+
+// ===== 成本事後補填 =====
+const zeroCost = () => {
+  const e = setup();
+  e.post({ action: 'saveItem', originalName: '仙草奶茶', name: '仙草奶茶', price: 55, cost: 0, sweetnesses: [] });
+  e.post({ action: 'openStall', date: '20261105', location: '中友', items: [{ name: '仙草奶茶', prepared: 10, waste: 4 }] });
+  return e;
+};
+const setCost = (e, cost, price = 55) => e.post({ action: 'saveItem', originalName: '仙草奶茶', name: '仙草奶茶', price, cost, sweetnesses: [] });
+const rec = e => e.get({ action: 'getHistory' }).records[0];
+t('cost filled in later applies to sessions recorded with cost 0', () => {
+  const e = zeroCost(); assert.strictEqual(rec(e).wasteCost, 0);
+  setCost(e, 20);
+  assert.strictEqual(rec(e).wasteCost, 80); assert.strictEqual(rec(e).profit, 6 * 55 - 10 * 20);
+  assert.strictEqual(e.sheets['出攤紀錄'].rows[1][8], 20, '寫入定版');
+});
+t('after being filled, later cost changes do not rewrite that session', () => {
+  const e = zeroCost(); setCost(e, 20); setCost(e, 30, 60);
+  assert.strictEqual(rec(e).wasteCost, 80); assert.strictEqual(rec(e).revenue, 6 * 55);
+});
+t('rows already showing the current cost (snapshot 0, cost set before this fix) are frozen at the old value on next change', () => {
+  const e = zeroCost(); e.sheets['品項設定'].rows[1][2] = 13;
+  assert.strictEqual(rec(e).wasteCost, 4 * 13, '讀取時即套用現行成本');
+  setCost(e, 25); assert.strictEqual(rec(e).wasteCost, 4 * 13);
+});
+t('legacy rows without snapshot are frozen before price change and before delete', () => {
+  const seed = () => setup({ rec: [['d', 'l', 'i', 's', 'e', 'f', 'g'], ['20261101', '中友', '仙草奶茶', '', 10, 4, '已收攤']], maxCols: 7 });
+  const a = seed(); setCost(a, 50, 99); assert.deepStrictEqual([rec(a).revenue, rec(a).wasteCost], [6 * 55, 4 * 20]);
+  const b = seed(); b.post({ action: 'deleteItem', name: '仙草奶茶' }); assert.deepStrictEqual([rec(b).revenue, rec(b).wasteCost], [6 * 55, 4 * 20]);
+});
+t('positive snapshots and other items are never overwritten; rename keeps frozen values', () => {
+  const e = setup();
+  e.post({ action: 'openStall', date: '20261105', location: '中友', items: [{ name: '仙草奶茶', prepared: 10, waste: 4 }, { name: '烏龍綠茶', prepared: 5, waste: 1 }] });
+  e.post({ action: 'saveItem', originalName: '仙草奶茶', name: '新名字', price: 99, cost: 77, sweetnesses: [] });
+  const r = e.sheets['出攤紀錄'].rows; assert.deepStrictEqual([r[1][2], r[1][7], r[1][8], r[2][8]], ['新名字', 55, 20, 14]);
+});
+t('editing a day recorded with cost 0 picks up the current cost', () => {
+  const e = zeroCost(); e.sheets['品項設定'].rows[1][2] = 9;
+  e.post({ action: 'openStall', date: '20261105', location: '中友', items: [{ name: '仙草奶茶', prepared: 10, waste: 4 }] });
+  assert.deepStrictEqual(e.sheets['出攤紀錄'].rows[1].slice(7, 9), [55, 9]);
+});
 console.log('\nALL', n, 'backend tests passed');
