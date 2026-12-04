@@ -1,6 +1,6 @@
 # 出攤管理系統 — Code & Architecture Review Handoff
 
-> 產生日期：2026-11-05 ｜ 分支：`main` ｜ 程式碼 commit：`7b9a9ac`｜GAS 部署 @47
+> 產生日期：2026-11-05 ｜ 分支：`main` ｜ 程式碼 commit：`012961c`｜GAS 部署 @48
 > 用途：交給另一個 AI 做全局架構與程式碼雙重檢核。第 4 節已嵌入全部原始碼（共 2 個程式檔 + 2 個設定檔），不需另外取得檔案。
 
 ---
@@ -43,7 +43,7 @@
 | 前端託管 | GitHub Pages | `https://berniekang2003.github.io/tea-shop-system/`，push 到 `main` 後自動部署 |
 | 後端 | Google Apps Script Web App（V8 runtime） | `executeAs: USER_DEPLOYING`, `access: ANYONE_ANONYMOUS`，時區 `Asia/Taipei` |
 | 資料庫 | Google Sheets（綁定在 GAS 專案的試算表） | 3 個工作表，見第 3 節 |
-| 部署工具 | clasp 3.3.0 | `.clasp.json` 的 `rootDir` 指向 `gas/`；線上部署 ID 固定，目前 @47 |
+| 部署工具 | clasp 3.3.0 | `.clasp.json` 的 `rootDir` 指向 `gas/`；線上部署 ID 固定，目前 @48 |
 | 其他 | 無 CI、無 linter；`tests/` 有後端單元測試（`node tests/backend_test.js`）與瀏覽器端到端輔助檔 | |
 
 GAS 部署：`AKfycbyKrS_BEKBj7Y2ZGq6iz4996VXMAApjxsNwaHFysmmjzsDjWi_L8p7O4LwM-8yJP_w-FQ`（@44）。前端內寫死此 `/exec` 網址。無任何 `.env` 或機密檔；唯一的「憑證」概念是這個公開網址本身（見第 5、6 節）。
@@ -59,7 +59,7 @@ GAS 部署：`AKfycbyKrS_BEKBj7Y2ZGq6iz4996VXMAApjxsNwaHFysmmjzsDjWi_L8p7O4LwM-8
 │   ├── 程式碼.js          # 整個後端：doGet/doPost 路由 + Sheets CRUD + 統計（約 400 行）；檔名須與雲端一致，否則 clasp push 會產生重複檔案
 │   └── appsscript.json   # GAS manifest：V8、Asia/Taipei、webapp 匿名存取設定
 ├── tests/
-│   ├── backend_test.js    # 後端單元測試：以假 Sheet 載入 gas/程式碼.js，25 項（含 API 呼叫次數斷言）
+│   ├── backend_test.js    # 後端單元測試：以假 Sheet 載入 gas/程式碼.js，31 項（含 API 呼叫次數斷言）
 │   └── e2e_harness.js     # 瀏覽器端到端輔助：頁面內以假試算表執行真實後端程式碼並接管 fetch（需手動 http.server + 瀏覽器）
 ├── .clasp.json           # clasp 專案連結（scriptId + rootDir=gas）
 ├── .claude/
@@ -94,7 +94,7 @@ POST 刻意不設 `Content-Type`（瀏覽器送 `text/plain`），避免 CORS pr
 
 - 「場次」沒有獨立表／主鍵：**一個場次＝同一個日期的所有列**（同日期的列在插入時連續）。同一日期只能有一場。
 - 場次的「地點」取該日第一列、「狀態」取該日最後一列的 G 欄。
-- H、I、J 欄為舊資料所無：H、I 空白的舊列讀取時退回品項設定的現行價格；J 空白視為追加 0。欄數不足 10 的工作表在讀取時以空字串補齊、寫入時自動補欄並補上 H1/I1/J1 表頭（已有自訂表頭不覆寫）。
+- H、I、J 欄為舊資料所無：**H、I 空白或 0 視為「記錄當下尚未設定」**，讀取時退回品項設定的現行值；`saveItem`／`deleteItem` 在改值或刪除前先呼叫 `freezeSnapshots`，把該品項這類列以「調整前的值（原本沒設定則用新值）」定版寫入，之後改價不回溯。大於 0 的快照永不覆寫（因此真正想設 0 元的成本無法被表達為歷史值）。J 空白視為追加 0。欄數不足 10 的工作表在讀取時以空字串補齊、寫入時自動補欄並補上 H1/I1/J1 表頭（已有自訂表頭不覆寫）。
 - **備貨總量＝E（原備貨）＋J（追加）**。API 回傳的 `prepared` 是總量，`extra` 是 J；前端以 `prepared − extra` 還原原備貨給表單編輯。
 - 寫入文字欄位（地點、品項、甜度）時，開頭為 `=`、`+`、`-`、`@`、Tab、CR 者會加上單引號前綴（`safeText`）以防公式注入。
 
@@ -202,6 +202,11 @@ function num(v, fallback) {
   return isNaN(n) ? fallback : n;
 }
 
+function snapOr(v, fallback) {
+  const n = num(v, 0);
+  return n > 0 ? n : fallback;
+}
+
 function safeText(s) {
   s = String(s === null || s === undefined ? '' : s);
   return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
@@ -252,7 +257,7 @@ function readRecords() {
   return { sheet, rows: readRecRange(sheet) };
 }
 
-// 優先使用該列的價格快照；舊資料（H、I 欄空白）退回品項設定的現行價格
+// 優先使用該列的價格快照；快照空白或 0（記錄當下尚未設定）退回品項設定的現行值
 function rowToItem(r, priceMap) {
   const name = toStr(r[2]);
   const pm = priceMap[name] || { price: 0, cost: 0 };
@@ -263,8 +268,8 @@ function rowToItem(r, priceMap) {
     prepared: (Number(r[4]) || 0) + extra,   // 備貨總量＝原備貨＋追加
     extra,
     waste: hasVal(r[5]) ? Number(r[5]) : null,
-    price: num(r[7], pm.price),
-    cost: num(r[8], pm.cost)
+    price: snapOr(r[7], pm.price),
+    cost: snapOr(r[8], pm.cost)
   };
 }
 
@@ -334,6 +339,9 @@ function saveItem(data) {
   if (name !== searchName && rows.some(r => toStr(r[0]) === name)) return respond({ error: '已有同名品項' });
   const sweets = (data.sweetnesses || []).map(s => String(s).replace(/[,，]/g, '').trim()).filter(Boolean);
   const row = [safeText(name), Number(data.price) || 0, Number(data.cost) || 0, safeText(sweets.join(','))];
+  const next = { price: row[1], cost: row[2] };
+  const prev = idx >= 0 ? getPriceMap()[searchName] : null;
+  freezeSnapshots(searchName, prev || next, next);
   if (idx >= 0) {
     sheet.getRange(idx + 2, 1, 1, 4).setValues([row]);
     if (name !== searchName) renameInRecords(searchName, name);
@@ -341,6 +349,26 @@ function saveItem(data) {
     sheet.appendRow(row);
   }
   return respond({ ok: true });
+}
+
+// 出攤紀錄中快照空白或 0 的列：以調整前的值定版（原本沒設定則用新值），之後再改價不會回溯影響
+function freezeSnapshots(name, prev, next) {
+  const sheet = SS.getSheetByName('出攤紀錄');
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  const price = prev.price > 0 ? prev.price : next.price;
+  const cost  = prev.cost  > 0 ? prev.cost  : next.cost;
+  const rows = readRecRange(sheet);
+  let changed = false;
+  const values = rows.map(r => {
+    if (toStr(r[2]) !== name) return [r[7], r[8]];
+    const h = num(r[7], 0) > 0 || !(price > 0) ? r[7] : price;
+    const i = num(r[8], 0) > 0 || !(cost > 0) ? r[8] : cost;
+    if (h !== r[7] || i !== r[8]) changed = true;
+    return [h, i];
+  });
+  if (!changed) return;
+  ensureRecCols(sheet);
+  sheet.getRange(2, 8, rows.length, 2).setValues(values);
 }
 
 function renameInRecords(oldName, newName) {
@@ -355,7 +383,12 @@ function deleteItem(data) {
   if (sheet.getLastRow() <= 1) return respond({ ok: true });
   const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (toStr(rows[i][0]) === data.name) { sheet.deleteRow(i + 2); break; }
+    if (toStr(rows[i][0]) === data.name) {
+      const cur = getPriceMap()[data.name];
+      if (cur) freezeSnapshots(data.name, cur, cur);
+      sheet.deleteRow(i + 2);
+      break;
+    }
   }
   return respond({ ok: true });
 }
@@ -428,7 +461,7 @@ function openStall(data) {
     if (toStr(r[0]) !== date) return;
     toDelete.push(i + 2);
     const name = toStr(r[2]);
-    if (hasVal(r[7]) && hasVal(r[8])) oldSnap[name] = { price: Number(r[7]), cost: Number(r[8]) };
+    oldSnap[name] = { price: num(r[7], 0), cost: num(r[8], 0) };
     oldExtra[name] = num(r[9], 0);
   });
   const extraOf = it => hasVal(it.extra) ? Number(it.extra) : (oldExtra[String(it.name).trim()] || 0);
@@ -451,7 +484,9 @@ function openStall(data) {
 
   const newRows = items.map(it => {
     const name = String(it.name).trim();
-    const snap = oldSnap[name] || priceMap[name] || { price: num(it.price, 0), cost: num(it.cost, 0) };
+    const cur = priceMap[name] || { price: num(it.price, 0), cost: num(it.cost, 0) };
+    const old = oldSnap[name] || {};
+    const snap = { price: snapOr(old.price, cur.price), cost: snapOr(old.cost, cur.cost) };
     return [
       date, safeText(location), safeText(name), safeText(it.sweetness || ''),
       Number(it.prepared),
@@ -1659,7 +1694,7 @@ async function saveItemAction(btn) {
     const res = await apiPost({ action: 'saveItem', originalName: state.editItemOriginal || name, name, price, cost, sweetnesses: window._editSweets || [] });
     if (res.ok) {
       state.items = (await apiGet('getItems')).items || [];
-      state.records = null;
+      await refreshStall();
       toast('已儲存');
       go('settings');
       return;
@@ -1756,11 +1791,11 @@ loadAll();
 
 ### 已完成並測試通過
 測試方式共三層，全程 console 零錯誤：
-1. **後端單元測試**（Node `vm` 載入 `gas/程式碼.js`＋假 Sheet，計算 API 呼叫次數）25 項全過（`tests/backend_test.js`，含追加新品項：`create:true` 插入在當日最後一列後、同日列連續、不帶旗標／已收攤／無此日期／混合含無效項皆拒絕且不部分寫入、新品項可收攤並計入營收毛利、`prepared:0` 只在追加 > 0 時允許、超過 4 個品項；追加：累加與單次寫入、非正整數／重複／不存在／已收攤皆拒絕且不部分寫入、剩餘上限＝原備貨＋追加、營收／毛利／報廢成本含追加、修改開攤時 `extra` 未帶沿用／帶值覆寫／帶 0 清除、快照與追加同時保留、舊 7／9 欄資料相容）；原 12 項：舊 7 欄資料 fallback、快照寫入與調價／刪品項後歷史不變、單請求補登（全部有 waste→已收攤，部分→忽略並維持開攤中）、修改同日資料沿用快照且新品項取現價、批次刪除（兩段連續區段＝2 次 `deleteRows`、0 次 `deleteRow`）、`closeStall` 單次 `setValues` 與錯誤輸入拒絕、`LockService` 取得／釋放（含錯誤與逾時路徑）、`safeText` 六種開頭、`getInit`、只有 7 欄的表自動補欄、無效 `openStall` 不會清掉既有資料、改名同步／重複擋下／甜度逗號清除。
+1. **後端單元測試**（Node `vm` 載入 `gas/程式碼.js`＋假 Sheet，計算 API 呼叫次數）31 項全過（`tests/backend_test.js`，含成本事後補填連動與定版；含追加新品項：`create:true` 插入在當日最後一列後、同日列連續、不帶旗標／已收攤／無此日期／混合含無效項皆拒絕且不部分寫入、新品項可收攤並計入營收毛利、`prepared:0` 只在追加 > 0 時允許、超過 4 個品項；追加：累加與單次寫入、非正整數／重複／不存在／已收攤皆拒絕且不部分寫入、剩餘上限＝原備貨＋追加、營收／毛利／報廢成本含追加、修改開攤時 `extra` 未帶沿用／帶值覆寫／帶 0 清除、快照與追加同時保留、舊 7／9 欄資料相容）；原 12 項：舊 7 欄資料 fallback、快照寫入與調價／刪品項後歷史不變、單請求補登（全部有 waste→已收攤，部分→忽略並維持開攤中）、修改同日資料沿用快照且新品項取現價、批次刪除（兩段連續區段＝2 次 `deleteRows`、0 次 `deleteRow`）、`closeStall` 單次 `setValues` 與錯誤輸入拒絕、`LockService` 取得／釋放（含錯誤與逾時路徑）、`safeText` 六種開頭、`getInit`、只有 7 欄的表自動補欄、無效 `openStall` 不會清掉既有資料、改名同步／重複擋下／甜度逗號清除。
 2. **端到端（前端 ＋ 真實後端程式碼 ＋ 假 Sheet）**：在手機尺寸瀏覽器中載入 `index.html`，`fetch` 導向「執行真實 `gas/程式碼.js` 的假試算表」：啟動只發 1 個 `getInit`；備貨／剩餘的空白、`10abc`、負數、小數、全形數字、0、超過備貨皆被擋；單一 `openStall` 完成補登且快照欄位寫入；調價 55→99 後當日營業額不變；修改已收攤場次的備貨沿用舊快照；清空剩餘需 `confirm` 並回到開攤中；收攤表單即時預覽的「待輸入／數字有誤／超過備貨」；刪除品項後當日歷史金額保留；`loadStall`／`loadRecords` 進行中切到表單並打字，回應完成後輸入不被清掉；`_editSweets` 不被重設；舊版 GAS（`getInit` 回 error）退回 3 請求；離線載入失敗；紀錄頁區間／地點／圖表（前一輪）。
 3. **追加功能端到端（前端＋真實後端程式碼＋假 Sheet）**：開攤→追加畫面（空白／亂碼／負數／0 的預覽與送出驗證）→追加 12 再追加 8（累加為 20）→收攤上限為總量→營收／報廢成本／毛利含追加→已收攤時追加畫面與後端皆拒絕→修改表單顯示原備貨／追加／剩餘、不動直接儲存結果不變、修正追加、清除追加→補登一次填完備貨＋追加＋剩餘→紀錄頁顯示「追加 N」→追加畫面輸入中背景載入完成不洗掉輸入。
 4. **追加新品項端到端（本輪，使用者情境「開攤帶 4 項、之後追加 2 個新品項」）**：設定 6 品項→開攤 4 項→追加畫面同時追加 1 個既有品項＋2 個新品項（含甜度）→場次變 6 項且總量／最高營收核對無誤→再進追加畫面「新增其他品項」區塊消失→「修改開攤」顯示 6 欄且新品項備貨 0／追加 N、不動儲存後資料完全不變→備貨留空但追加有值視為備貨 0、兩者皆 0 被擋→6 項收攤與營收核對→已收攤場次不動儲存結果完全一致→設定刪除其中一個品項後仍保留並可儲存→新場次以「再加一個品項」從 4 欄加到 5 欄一次補登。
-5. **線上部署驗證**：GAS @47 的 `getInit`、`getHistory`（含 `profit` 與 `extra`）、`getItems` 對真實資料以唯讀 GET 驗證回應正常。
+5. **線上部署驗證**：GAS @48 的 `getInit`、`getHistory`（含 `profit` 與 `extra`）、`getItems` 對真實資料以唯讀 GET 驗證回應正常。
 
 ### 尚未驗證／未完成
 - **未對真實試算表做寫入測試**（避免污染使用者資料）；所有寫入邏輯僅在假 Sheet 驗證。尤其 `setValues` 寫入以 `'` 開頭的字串在真實 Sheets 是否被當成文字前綴並隱藏（預期如此），以及 `deleteRows`、`insertColumnsAfter` 在真實環境的行為，需實機確認。
